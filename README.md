@@ -29,14 +29,14 @@ Video reader ──► Frame extractor ──► consecutive frame pairs (A, B)
                        Scene-cut detector ──┤  (hard cut → skip interpolation)
                                             ▼
                                ONNX inference engine
-                     resize → RGB → normalize → model → middle frame
+       resize (Fast/Balanced only) → RGB → normalize → model → middle frame
                                             │
                      Static overlay restoration (optional)
                                             ▼
 Video writer (A, A½, B, B½ …) ──► Audio merge (FFmpeg) ──► Output MP4/MKV
 ```
 
-**Frame pairs are the unit of processing.** The engine reads the video, feeds each pair of consecutive frames to the selected model, and writes the original frames with the predicted frames in between. The models work at a fixed 448×256 input size. The inference engine resizes frames on the way in and scales predictions back to the video's own resolution on the way out, so the rest of the pipeline never has to know about model limits.
+**Frame pairs are the unit of processing.** The engine reads the video, feeds each pair of consecutive frames to the selected model, and writes the original frames with the predicted frames in between. The Fast and Balanced models work at a fixed 448×256 input size. For those, the inference engine resizes frames on the way in and scales predictions back to the video's own resolution on the way out. The Pro model accepts dynamic resolutions, so in Pro mode frames are interpolated at their native resolution with no downscaling. Either way, the rest of the pipeline never has to know about model limits.
 
 ### Models
 
@@ -44,7 +44,7 @@ Video writer (A, A½, B, B½ …) ──► Audio merge (FFmpeg) ──► Outpu
 |---|---|---|
 | **Fast** | BasicFlowInterp | Lightweight CNN encoder–decoder that predicts two optical flows and a blending mask, then warps and blends the input frames |
 | **Balanced** | PlusFlowInterp | Feature pyramid → multi-scale optical flow → feature warping → residual U-Net refinement |
-| **Pro** | ProFlowInterp | Multi-scale flow + ResNet-SE encoder, flow-guided deformable alignment, dual-scale Transformer bottleneck and hierarchical SE decoder; supports dynamic resolution |
+| **Pro** | ProFlowInterp | Multi-scale flow + ResNet-SE encoder, flow-guided deformable alignment, dual-scale Transformer bottleneck and hierarchical SE decoder; runs at native resolution (see [Pro mode](#pro-mode)) |
 
 Each model ships as a self-contained package in `models/<name>/`:
 - `model.onnx`: the exported computation graph
@@ -52,6 +52,36 @@ Each model ships as a self-contained package in `models/<name>/`:
 - `README.md`: deployment notes
 
 The **model registry** finds and validates these packages automatically. To add a new model, drop in a new folder. No pipeline code needs to change.
+
+### Pro mode
+
+Pro mode (`preset="pro"`) is the maximum-quality setting. It runs **ProFlowInterp** (`ProModel`), the most advanced architecture in the project. Fast and Balanced mostly warp and blend the input frames. Pro adds deformable feature alignment and Transformer-based reasoning on top of optical flow, so it handles large motion, occlusions and fine texture better.
+
+**Architecture:**
+
+1. **ResNet-SE encoder**: residual blocks with Squeeze-and-Excitation channel attention extract features from both frames at 1×, ½, ¼ and ⅛ scale.
+2. **Multi-scale optical flow**: estimates bidirectional flow and a blending mask at each scale, from coarse to fine, then warps both input frames toward the middle time step.
+3. **Flow-guided deformable alignment**: at every scale, features are warped by the flow and then refined with a deformable convolution (9 learned sampling points per position with attention weights). This corrects areas where optical flow alone is wrong, such as occlusions and motion boundaries. It's written entirely with `grid_sample`, so it exports cleanly to ONNX with no custom operators.
+4. **Dual-scale Transformer bottleneck**:
+   - cross-attention fuses the two frames' ⅛-scale features
+   - global self-attention (6 layers) at ⅛ scale captures scene-wide motion context
+   - the result is upsampled, fused with ¼-scale features, and refined with local window self-attention (8×8 windows, 2 layers)
+5. **Hierarchical SE decoder**: upsamples back to full resolution using the aligned skip features from both frames. It predicts an RGB residual and a correction to the blending mask.
+6. **Final blend**: the warped frames are blended with the refined mask, the residual detail is added, and the output is clamped to [0, 1].
+
+**Training:**
+- Pro has its own training script (`pro_train.py`) and loss function (`ProLoss`).
+- The loss has three parts: a full-resolution **Charbonnier** reconstruction loss, a **VGG-16 perceptual loss** (weight 0.05) for sharper texture, and **deep supervision** at ½ and ¼ scale (weights 0.3 and 0.15).
+- Optimizer and schedule: Adam, learning rate 1e-4, halved at epochs 20 and 27, 30 epochs in total, batch size 12.
+- Mixed precision (AMP) with gradient clipping (max norm 1.0), which keeps the Transformer and deformable layers stable.
+- Training resumes automatically from the latest checkpoint, and the best checkpoint is chosen by validation PSNR.
+
+**Deployment:**
+- Exported to ONNX (opset 17) with two inputs (`img1`, `img3`) and dynamic batch and spatial axes.
+- Shipped in `models/pro/`.
+- Because the graph accepts any resolution, the engine skips the resize step (`"resize": false` in `model_info.json`) and runs the model on frames at their original size.
+
+**Trade-off:** Pro is the slowest and most memory-hungry preset. A GPU is strongly recommended, especially for 1080p input.
 
 ---
 
@@ -72,7 +102,7 @@ The data pipeline:
 - **Moving-text augmentation**: frame interpolation models tend to flicker on text. To counter this, 30% of training sequences (13,927) get synthetic text overlays that move in a straight line across the three frames, so the middle frame stays a correct ground truth.
 
 ### Training setup
-PyTorch, Adam optimizer, L1 reconstruction loss and mixed-precision (AMP) training. Validation PSNR/SSIM is tracked each epoch. Experiments are logged to **Weights & Biases**: [wandb.ai/theia-vfi/theia-vfi](https://wandb.ai/theia-vfi/theia-vfi).
+The models are trained in PyTorch with the Adam optimizer (learning rate 1e-4) and mixed-precision (AMP) training. The current training scripts use Charbonnier reconstruction losses with multi-scale supervision and a multi-step learning-rate schedule. Pro also adds a perceptual loss (see [Pro mode](#pro-mode)). Validation PSNR/SSIM is tracked each epoch. Experiments are logged to **Weights & Biases**: [wandb.ai/theia-vfi/theia-vfi](https://wandb.ai/theia-vfi/theia-vfi).
 
 ### Results: Vimeo-90K official test set (3,782 sequences, 448×256)
 
